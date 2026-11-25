@@ -37,6 +37,14 @@
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
 
+// I like these one-line macros
+#define EN_HIGH()   (HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_SET))
+#define EN_LOW()    (HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET))
+
+// I still like these one-line macros
+#define RS_HIGH()   (HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_SET))
+#define RS_LOW()    (HAL_GPIO_WritePin(GPIOA, GPIO_PIN_8, GPIO_PIN_RESET))
+
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
@@ -61,6 +69,7 @@ static void MX_USART6_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
 void LCD_Nibble(uint8_t data, uint8_t regsel) {
 	if (regsel) {
 		RS_HIGH();
@@ -70,77 +79,84 @@ void LCD_Nibble(uint8_t data, uint8_t regsel) {
 
 	// Configure each bit:
 	if (data & 0x01) {
-		GPIOB->BSRR = (1 << 15);
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_15, GPIO_PIN_SET);
 	} else {
-		GPIOB->BSRR = (1 << (15 + 16));
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_15, GPIO_PIN_RESET);
 	}
 
 	if (data & 0x02) {
-		GPIOB->BSRR = (1 << 14);
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
 	} else {
-		GPIOB->BSRR = (1 << (14 + 16));
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_RESET);
 	}
 
 	if (data & 0x04) {
-		GPIOB->BSRR = (1 << 9);
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_SET);
 	} else {
-		GPIOB->BSRR = (1 << (9 + 16));
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_9, GPIO_PIN_RESET);
 	}
 
 	if (data & 0x08) {
-		GPIOB->BSRR = (1 << 8);
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_SET);
 	} else {
-		GPIOB->BSRR = (1 << (8 + 16));
+		HAL_GPIO_WritePin(GPIOB, GPIO_PIN_8, GPIO_PIN_RESET);
 	}
 
 	// Cycle Enable pulse to latch!
 
 	EN_HIGH();
-	TIM3_DelayMs(2); // Setup time is 1 ms
+	HAL_Delay(2); // Setup time is 1 ms
 	EN_LOW(); // LATCH!
-	TIM3_DelayMs(2);
+	HAL_Delay(2);
 }
 
 // Interrupts are blocked while a byte is sent so an ISR can't split the two nibbles
 // (that knocks the LCD out of 4-bit sync). PRIMASK is restored, not just re-enabled,
 // so this also works when called from inside an ISR.
 void LCD_Cmd(uint8_t cmd) {
-	uint32_t primask = __get_PRIMASK();
-	__disable_irq();
 	LCD_Nibble(cmd >> 4, 0);
 	LCD_Nibble(cmd & 0x0F, 0);
-	__set_PRIMASK(primask);
 }
 
 void LCD_Data(uint8_t cmd) {
-	uint32_t primask = __get_PRIMASK();
-	__disable_irq();
 	LCD_Nibble(cmd >> 4, 1);
 	LCD_Nibble(cmd & 0x0F, 1);
-	__set_PRIMASK(primask);
 }
 
 void LCD_Initialize(void) {
 	// Wait for VDD stability
-	TIM3_DelayMs(100);
+	HAL_Delay(100);
 
 	// HD44780 4-bit mode
 	LCD_Nibble(0x03, 0);
-	TIM3_DelayMs(10);
+	HAL_Delay(10);
 	LCD_Nibble(0x03, 0);
-	TIM3_DelayMs(2);
+	HAL_Delay(2);
 	LCD_Nibble(0x03, 0);
-	TIM3_DelayMs(2);
+	HAL_Delay(2);
 
 	LCD_Nibble(0x02, 0);
-	TIM3_DelayMs(2);
+	HAL_Delay(2);
 
 	// Now that the LCD is in 4-bit mode, initialize commands!
 	LCD_Cmd(0x28); // 4-bit mode configuration
 	LCD_Cmd(0x0C); // Display ON, hide cursor
 	LCD_Cmd(0x06); // Increment write address
 	LCD_Cmd(0x01); // Execute clear layout
-	TIM3_DelayMs(5);
+	HAL_Delay(5);
+}
+
+// Send each character through and do pointer arithmetic
+void LCD_DisplayString(char *line1, char *line2) {
+    LCD_Cmd(0x01); // Execute clear layout
+	while (*line1) {
+		LCD_Data(*line1++);
+	}
+
+	LCD_Cmd(0xC0); // Set cursor to line 2
+	while (*line2) {
+		LCD_Data(*line2++);
+	}
 }
 /* USER CODE END 0 */
 
@@ -179,6 +195,9 @@ int main(void)
   MX_TIM3_Init();
   MX_USART6_UART_Init();
   /* USER CODE BEGIN 2 */
+
+  LCD_Initialize();
+  LCD_DisplayString("Hello Keirsten", "Hello Xavier");
 
   /* USER CODE END 2 */
 
