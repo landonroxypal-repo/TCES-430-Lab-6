@@ -61,7 +61,87 @@ static void MX_USART6_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+void LCD_Nibble(uint8_t data, uint8_t regsel) {
+	if (regsel) {
+		RS_HIGH();
+	} else {
+		RS_LOW();
+	}
 
+	// Configure each bit:
+	if (data & 0x01) {
+		GPIOB->BSRR = (1 << 15);
+	} else {
+		GPIOB->BSRR = (1 << (15 + 16));
+	}
+
+	if (data & 0x02) {
+		GPIOB->BSRR = (1 << 14);
+	} else {
+		GPIOB->BSRR = (1 << (14 + 16));
+	}
+
+	if (data & 0x04) {
+		GPIOB->BSRR = (1 << 9);
+	} else {
+		GPIOB->BSRR = (1 << (9 + 16));
+	}
+
+	if (data & 0x08) {
+		GPIOB->BSRR = (1 << 8);
+	} else {
+		GPIOB->BSRR = (1 << (8 + 16));
+	}
+
+	// Cycle Enable pulse to latch!
+
+	EN_HIGH();
+	TIM3_DelayMs(2); // Setup time is 1 ms
+	EN_LOW(); // LATCH!
+	TIM3_DelayMs(2);
+}
+
+// Interrupts are blocked while a byte is sent so an ISR can't split the two nibbles
+// (that knocks the LCD out of 4-bit sync). PRIMASK is restored, not just re-enabled,
+// so this also works when called from inside an ISR.
+void LCD_Cmd(uint8_t cmd) {
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	LCD_Nibble(cmd >> 4, 0);
+	LCD_Nibble(cmd & 0x0F, 0);
+	__set_PRIMASK(primask);
+}
+
+void LCD_Data(uint8_t cmd) {
+	uint32_t primask = __get_PRIMASK();
+	__disable_irq();
+	LCD_Nibble(cmd >> 4, 1);
+	LCD_Nibble(cmd & 0x0F, 1);
+	__set_PRIMASK(primask);
+}
+
+void LCD_Initialize(void) {
+	// Wait for VDD stability
+	TIM3_DelayMs(100);
+
+	// HD44780 4-bit mode
+	LCD_Nibble(0x03, 0);
+	TIM3_DelayMs(10);
+	LCD_Nibble(0x03, 0);
+	TIM3_DelayMs(2);
+	LCD_Nibble(0x03, 0);
+	TIM3_DelayMs(2);
+
+	LCD_Nibble(0x02, 0);
+	TIM3_DelayMs(2);
+
+	// Now that the LCD is in 4-bit mode, initialize commands!
+	LCD_Cmd(0x28); // 4-bit mode configuration
+	LCD_Cmd(0x0C); // Display ON, hide cursor
+	LCD_Cmd(0x06); // Increment write address
+	LCD_Cmd(0x01); // Execute clear layout
+	TIM3_DelayMs(5);
+}
 /* USER CODE END 0 */
 
 /**
