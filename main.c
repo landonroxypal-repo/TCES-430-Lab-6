@@ -36,6 +36,10 @@
 // "M:" + a 16-char LCD line = 18, so 32 leaves headroom.
 #define BT_LINE_MAX  32
 
+// PI11 must read the same level for this long before we believe it.
+// Mechanical buttons "bounce" (flicker on/off) for a few ms when pressed.
+#define BTN_DEBOUNCE_MS  30
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -100,6 +104,10 @@ static void On_PinMessage(const char *pin);
 static void On_ClearMessage(void);
 static void On_TextMessage(const char *text);
 static void On_UnknownMessage(const char *line);
+
+// PI11 local override button (bodies in USER CODE 4)
+static uint8_t Button_PressedEvent(void);
+static void On_OverrideButton(void);
 
 /* USER CODE END PFP */
 
@@ -259,9 +267,15 @@ int main(void)
       BT_HandleLine(line);     // slow work (LCD, buzzer, replies) happens HERE, not in the ISR
     }
 
-    // ---- Other events go here (PI11 button, buzzer timing, ...) ----
-    // Everything in this loop must be non-blocking so the line check above
-    // keeps running.
+    // ---- Event: PI11 override button pressed (polled + debounced) ----
+    if (Button_PressedEvent())   // true ONCE per physical press
+    {
+      On_OverrideButton();
+    }
+
+    // ---- Other events go here (buzzer timing, ...) ----
+    // Everything in this loop must be non-blocking so the checks above
+    // keep running.
 
     /* USER CODE END WHILE */
 
@@ -621,6 +635,66 @@ static void On_UnknownMessage(const char *line)
 
    strcat(dest, (char *)line);
   LCD_DisplayString(dest);
+}
+
+/* ======================================================================
+ *  PI11 LOCAL OVERRIDE BUTTON  (main-loop side, polled)
+ * ====================================================================== */
+
+/* Non-blocking debounced edge detector. Call it on EVERY loop pass.
+ * Returns 1 exactly once per press (the released -> pressed edge), after
+ * the pin has held steady for BTN_DEBOUNCE_MS. Returns 0 otherwise.
+ *
+ * PI11 (blue B1 button) is active-high on the F746-DISCO:
+ *   GPIO_PIN_SET = pressed, GPIO_PIN_RESET = released.
+ *
+ *          raw pin:  ___|‾|_|‾‾|_|‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾|_____
+ *                       └─bounce─┘
+ *   last_change_ms:              ^ (restarts on every flicker)
+ *   stable level:   ____________________|‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾‾|____
+ *                                       ^ 30 ms of steady HIGH -> return 1
+ */
+static uint8_t Button_PressedEvent(void)
+{
+  // 'static' locals keep their values between calls (like globals, but private)
+  static GPIO_PinState stable_level   = GPIO_PIN_RESET; // what we currently believe
+  static GPIO_PinState last_raw       = GPIO_PIN_RESET; // last thing the pin read
+  static uint32_t      last_change_ms = 0;              // when last_raw last changed
+
+  GPIO_PinState raw = HAL_GPIO_ReadPin(GPIOI, GPIO_PIN_11);
+  uint32_t now = HAL_GetTick();
+
+  if (raw != last_raw)
+  {
+    // Pin just moved (real press OR bounce) - restart the steady-time clock
+    last_raw = raw;
+    last_change_ms = now;
+    return 0;
+  }
+
+  if (raw != stable_level && (now - last_change_ms) >= BTN_DEBOUNCE_MS)
+  {
+    // Pin has held a NEW level long enough - accept it
+    stable_level = raw;
+
+    if (stable_level == GPIO_PIN_SET)
+      return 1;            // released -> pressed: this is the event
+    // pressed -> released: accepted silently (no event on release)
+  }
+
+  return 0;
+}
+
+/* Spec: silence buzzer, reset LCD to "SYSTEM LOCKED", transmit 'A' to Node A.
+ * Same actions from Locked or Unlocked (both of your FSM's PI11 arrows). */
+static void On_OverrideButton(void)
+{
+  __HAL_TIM_SET_AUTORELOAD(&htim3, 0);
+  HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_RESET);
+
+  system_status = "SYSTEM LOCKED";
+  LCD_DisplayString("");     // line 1 = system_status, line 2 blank
+  BT_SendStatus('A');        // emergency ack back to Node A
 }
 
 /* USER CODE END 4 */
