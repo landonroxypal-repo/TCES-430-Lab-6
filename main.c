@@ -606,6 +606,7 @@ static void On_PinMessage(const char *pin)
     	system_status = "ACCESS DENIED!";
     	BT_SendStatus('D');
     } else {
+    	HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_SET);
     	system_status = "ACCESS GRANTED!";
     	BT_SendStatus('G');
     }
