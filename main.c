@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <string.h>   // memcpy, strcpy, strcmp, strncmp
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,6 +31,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+// Longest message line we accept from Node A, not counting '\n'.
+// "M:" + a 16-char LCD line = 18, so 32 leaves headroom.
+#define BT_LINE_MAX  32
 
 /* USER CODE END PD */
 
@@ -55,6 +59,28 @@ UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
 
+/* ---------------- Bluetooth UART receive (USART6) ----------------------
+ * Only the UART callbacks (ISR side) touch these first four.
+ */
+static uint8_t rx_byte;                    // HAL drops each received byte here
+static char    rx_build[BT_LINE_MAX + 1];  // line being assembled, byte by byte
+static uint8_t rx_len = 0;                 // chars currently in rx_build
+static uint8_t rx_discarding = 0;          // 1 = bad/too-long line, skip to next '\n'
+static char *system_status = "LOCKED";
+
+/* Hand-off from ISR to main loop.
+ * ISR writes rx_line then sets line_ready = 1.
+ * Main loop copies rx_line out, then clears line_ready = 0.
+ * While line_ready == 1 the ISR will NOT touch rx_line.
+ */
+static char             rx_line[BT_LINE_MAX + 1];
+static volatile uint8_t line_ready = 0;
+
+/* Debug counters - watch these in the debugger's Live Expressions view */
+static volatile uint32_t bt_lines_received = 0;
+static volatile uint32_t bt_lines_dropped  = 0;  // main loop busy, or line too long
+static volatile uint32_t bt_uart_errors    = 0;  // overrun / framing / noise
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -64,6 +90,14 @@ static void MX_GPIO_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_USART6_UART_Init(void);
 /* USER CODE BEGIN PFP */
+
+// Bluetooth messaging (bodies in USER CODE 4)
+static void BT_SendStatus(uint8_t code);
+static void BT_HandleLine(const char *line);
+static void On_PinMessage(const char *pin);
+static void On_ClearMessage(void);
+static void On_TextMessage(const char *text);
+static void On_UnknownMessage(const char *line);
 
 /* USER CODE END PFP */
 
@@ -147,8 +181,11 @@ void LCD_Initialize(void) {
 }
 
 // Send each character through and do pointer arithmetic
-void LCD_DisplayString(char *line1, char *line2) {
+void LCD_DisplayString(char *line2) {
     LCD_Cmd(0x01); // Execute clear layout
+
+    char *line1 = system_status;
+
 	while (*line1) {
 		LCD_Data(*line1++);
 	}
@@ -199,8 +236,10 @@ int main(void)
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
 
   LCD_Initialize();
-  LCD_DisplayString("LOCKED", "");
+  LCD_DisplayString("");
 
+  // Arm the FIRST 1-byte receive. Returns immediately (does not wait).
+  // From here on, HAL_UART_RxCpltCallback re-arms itself after every byte.
   HAL_UART_Receive_IT(&huart6, &rx_byte, 1);
 
   /* USER CODE END 2 */
@@ -209,6 +248,19 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    // ---- Event: a complete Bluetooth line arrived (set by the UART ISR) ----
+    if (line_ready)
+    {
+      char line[BT_LINE_MAX + 1];
+      strcpy(line, rx_line);   // copy out first...
+      line_ready = 0;          // ...then release the slot so the ISR can fill it again
+      BT_HandleLine(line);     // slow work (LCD, buzzer, replies) happens HERE, not in the ISR
+    }
+
+    // ---- Other events go here (PI11 button, buzzer timing, ...) ----
+    // Everything in this loop must be non-blocking so the line check above
+    // keeps running.
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -411,6 +463,157 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/* ======================================================================
+ *  UART ISR SIDE - runs inside USART6_IRQHandler (stm32f7xx_it.c)
+ *
+ *  RULES: no HAL_Delay (SysTick is priority 15, USART6 is 0 -> HAL_Delay
+ *  would never return), no LCD calls (they use HAL_Delay), no transmits.
+ *  Just: store the byte, flag complete lines, re-arm.
+ * ====================================================================== */
+
+/* Called once per received byte (we always ask for exactly 1 byte). */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance != USART6)          // every UART shares this callback
+    return;
+
+  if (rx_byte == '\n')                    // ---- end of a message line ----
+  {
+    if (!rx_discarding && rx_len > 0)
+    {
+      if (!line_ready)                    // main loop took the previous line
+      {
+        memcpy(rx_line, rx_build, rx_len);
+        rx_line[rx_len] = '\0';
+        line_ready = 1;                   // <-- the "event" the main loop sees
+        bt_lines_received++;
+      }
+      else
+      {
+        bt_lines_dropped++;               // main loop hasn't taken the last one yet
+      }
+    }
+    rx_len = 0;                           // start fresh for the next line
+    rx_discarding = 0;
+  }
+  else if (rx_byte != '\r')               // ignore CR if a terminal sends CR+LF
+  {
+    if (rx_discarding)
+    {
+      // skipping the rest of a bad line until '\n'
+    }
+    else if (rx_len < BT_LINE_MAX)
+    {
+      rx_build[rx_len++] = (char)rx_byte; // append
+    }
+    else
+    {
+      rx_discarding = 1;                  // too long - throw the whole line away
+      bt_lines_dropped++;
+    }
+  }
+
+  // RE-ARM on EVERY path - each call only listens for ONE byte.
+  HAL_UART_Receive_IT(&huart6, &rx_byte, 1);
+}
+
+/* Called by HAL on UART errors. On OVERRUN, HAL has already CANCELLED the
+ * pending receive (see HAL_UART_IRQHandler) - without the re-arm below,
+ * Node B would go deaf permanently (same failure as the prelab bridge). */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance != USART6)
+    return;
+
+  bt_uart_errors++;
+  rx_len = 0;           // the partial line is probably corrupted...
+  rx_discarding = 1;    // ...so skip whatever is left of it until '\n'
+
+  // Restart reception. If reception is somehow still active (non-blocking
+  // error types), this just returns HAL_BUSY - harmless.
+  HAL_UART_Receive_IT(&huart6, &rx_byte, 1);
+}
+
+/* ======================================================================
+ *  MAIN-LOOP SIDE - called from while(1), so delays / LCD / transmit are OK
+ * ====================================================================== */
+
+/* Send a 1-byte status reply to Node A: 'G', 'D', or 'A'.
+ * Blocking, ~1 ms at 9600 baud. Main loop only - never from a callback. */
+static void BT_SendStatus(uint8_t code)
+{
+  HAL_UART_Transmit(&huart6, &code, 1, 10);
+}
+
+/* Route one complete line (no '\n', NUL-terminated) by its message type.
+ * Packet formats from the Lab 6 spec:
+ *     "P:1234"  PIN entry          -> On_PinMessage("1234")
+ *     "C"       reset/clear        -> On_ClearMessage()
+ *     "M:HELP"  quick-status text  -> On_TextMessage("HELP")
+ */
+static void BT_HandleLine(const char *line)
+{
+  if (strncmp(line, "P:", 2) == 0)
+  {
+    On_PinMessage(line + 2);          // pointer to the part after "P:"
+  }
+  else if (strcmp(line, "C") == 0)
+  {
+    On_ClearMessage();
+  }
+  else if (strncmp(line, "M:", 2) == 0)
+  {
+    On_TextMessage(line + 2);         // pointer to the part after "M:"
+  }
+  else
+  {
+    On_UnknownMessage(line);
+  }
+}
+
+/* ----------------------------------------------------------------------
+ *  MESSAGE HANDLERS - this is where YOUR state machine plugs in.
+ *  The bodies below are TEST PLACEHOLDERS: they only show what arrived on
+ *  the LCD so you can confirm the UART path works end to end. Replace them
+ *  with your FSM logic (PIN check, state changes, buzzer, LED, and
+ *  BT_SendStatus('G' / 'D' / 'A') replies).
+ * ---------------------------------------------------------------------- */
+
+static void On_PinMessage(const char *pin)
+{
+    char dest[50] = "RX PIN: ";
+
+    strcat(dest, (char *)pin);
+  // TODO (your FSM): validate + compare the PIN, update state, reply to Node A
+  LCD_DisplayString(dest);
+}
+
+static void On_ClearMessage(void)
+{
+  // TODO (your FSM): what does "C" mean in each of your states?
+  LCD_DisplayString("RX CLEAR:");
+}
+
+static void On_TextMessage(const char *text)
+{
+  // TODO (your FSM): spec says Line 1 status, Line 2 the message
+  // "RX MSG:"
+    char dest[50] = "RX MSG:";
+
+   strcat(dest, (char *)text);
+  LCD_DisplayString(dest);
+}
+
+static void On_UnknownMessage(const char *line)
+{
+  // Garbled or unexpected packet - decide whether to ignore or report it
+  // "RX ???:"
+    char dest[50] = "RX ???:";
+
+   strcat(dest, (char *)line);
+  LCD_DisplayString(dest);
+}
 
 /* USER CODE END 4 */
 
