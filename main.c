@@ -59,6 +59,8 @@ UART_HandleTypeDef huart6;
 
 /* USER CODE BEGIN PV */
 
+static char* super_secret_awesome_code = "5678";
+
 /* ---------------- Bluetooth UART receive (USART6) ----------------------
  * Only the UART callbacks (ISR side) touch these first four.
  */
@@ -66,7 +68,7 @@ static uint8_t rx_byte;                    // HAL drops each received byte here
 static char    rx_build[BT_LINE_MAX + 1];  // line being assembled, byte by byte
 static uint8_t rx_len = 0;                 // chars currently in rx_build
 static uint8_t rx_discarding = 0;          // 1 = bad/too-long line, skip to next '\n'
-static char *system_status = "LOCKED";
+static char *system_status = "SYSTEM LOCKED";
 
 /* Hand-off from ISR to main loop.
  * ISR writes rx_line then sets line_ready = 1.
@@ -585,19 +587,25 @@ static void On_PinMessage(const char *pin)
     char dest[50] = "RX PIN: ";
 
     strcat(dest, (char *)pin);
-  // TODO (your FSM): validate + compare the PIN, update state, reply to Node A
+
+    if (strcmp(pin, super_secret_awesome_code)) {
+    	system_status = "ACCESS DENIED!";
+    	BT_SendStatus('D');
+    } else {
+    	system_status = "ACCESS GRANTED!";
+    	BT_SendStatus('G');
+    }
   LCD_DisplayString(dest);
 }
 
 static void On_ClearMessage(void)
 {
-  // TODO (your FSM): what does "C" mean in each of your states?
+	system_status = "SYSTEM LOCKED";
   LCD_DisplayString("RX CLEAR:");
 }
 
 static void On_TextMessage(const char *text)
 {
-  // TODO (your FSM): spec says Line 1 status, Line 2 the message
   // "RX MSG:"
     char dest[50] = "RX MSG:";
 
