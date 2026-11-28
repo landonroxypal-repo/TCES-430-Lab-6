@@ -40,6 +40,13 @@
 // Mechanical buttons "bounce" (flicker on/off) for a few ms when pressed.
 #define BTN_DEBOUNCE_MS  30
 
+// Passive buzzer on PB4 = TIM3 CH1 PWM (same buzzer + settings as Lab 5).
+// TIM3 ticks at 1 MHz (16 MHz HSI / (Prescaler 15 + 1)).
+// The timer always runs; "off" just sets the duty cycle to 0%.
+#define BUZZER_PERIOD  250                                // 1 MHz / 250 = 4 kHz (loudest in Lab 5)
+#define BUZZER_ON()    (TIM3->CCR1 = BUZZER_PERIOD / 2)   // 50% duty -> tone
+#define BUZZER_OFF()   (TIM3->CCR1 = 0)                   // 0% duty  -> silent
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -64,6 +71,19 @@ UART_HandleTypeDef huart6;
 /* USER CODE BEGIN PV */
 
 static char* super_secret_awesome_code = "5678";
+
+/* ---------------- Buzzer pattern player (non-blocking) -----------------
+ * A pattern is a list of durations in ms. Steps alternate:
+ *   index 0 = ON, 1 = OFF, 2 = ON, 3 = OFF, ...
+ * Buzzer_Update() (called every main-loop pass) advances through it.
+ */
+static const uint16_t BEEP_DOUBLE[] = { 100, 100, 100 };  // beep, gap, beep
+static const uint16_t BEEP_ALARM[]  = { 1000 };           // one continuous 1-second tone
+
+static const uint16_t *buzz_pattern = NULL;  // NULL = nothing playing
+static uint8_t  buzz_steps      = 0;         // number of entries in the pattern
+static uint8_t  buzz_index      = 0;         // which step we're on
+static uint32_t buzz_step_start = 0;         // HAL_GetTick() when this step began
 
 /* ---------------- Bluetooth UART receive (USART6) ----------------------
  * Only the UART callbacks (ISR side) touch these first four.
@@ -108,6 +128,12 @@ static void On_UnknownMessage(const char *line);
 // PI11 local override button (bodies in USER CODE 4)
 static uint8_t Button_PressedEvent(void);
 static void On_OverrideButton(void);
+
+// Buzzer (bodies in USER CODE 4)
+static void Buzzer_Init(void);
+static void Buzzer_Play(const uint16_t *pattern, uint8_t steps);
+static void Buzzer_Stop(void);
+static void Buzzer_Update(void);
 
 /* USER CODE END PFP */
 
@@ -244,6 +270,7 @@ int main(void)
   /* USER CODE BEGIN 2 */
 
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  Buzzer_Init();   // give TIM3 a real 4 kHz period, start silent
 
   LCD_Initialize();
   LCD_DisplayString("");
@@ -273,7 +300,9 @@ int main(void)
       On_OverrideButton();
     }
 
-    // ---- Other events go here (buzzer timing, ...) ----
+    // ---- Time event: advance the buzzer pattern (beep -> gap -> beep ...) ----
+    Buzzer_Update();
+
     // Everything in this loop must be non-blocking so the checks above
     // keep running.
 
@@ -602,7 +631,10 @@ static void On_PinMessage(const char *pin)
 
     strcat(dest, (char *)pin);
 
-    if (strcmp(pin, super_secret_awesome_code)) {
+    uint8_t granted = (strcmp(pin, super_secret_awesome_code) == 0);
+
+    if (!granted) {
+    	HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_RESET); // a denied PIN after a grant re-locks: LED off
     	system_status = "ACCESS DENIED!";
     	BT_SendStatus('D');
     } else {
@@ -611,12 +643,21 @@ static void On_PinMessage(const char *pin)
     	BT_SendStatus('G');
     }
   LCD_DisplayString(dest);
+
+  // Start the sound AFTER the LCD update: LCD_DisplayString blocks for
+  // ~200+ ms (HAL_Delay per nibble), and Buzzer_Update() can't run during
+  // it - starting first would stretch the first 100 ms beep.
+  if (granted)
+    Buzzer_Play(BEEP_DOUBLE, sizeof BEEP_DOUBLE / sizeof BEEP_DOUBLE[0]);
+  else
+    Buzzer_Play(BEEP_ALARM, sizeof BEEP_ALARM / sizeof BEEP_ALARM[0]);
 }
 
 static void On_ClearMessage(void)
 {
+	HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_RESET);  // "SYSTEM LOCKED" -> LED off
 	system_status = "SYSTEM LOCKED";
-  LCD_DisplayString("RX CLEAR:");
+  LCD_DisplayString("RX CLEAR");
 }
 
 static void On_TextMessage(const char *text)
@@ -690,12 +731,70 @@ static uint8_t Button_PressedEvent(void)
  * Same actions from Locked or Unlocked (both of your FSM's PI11 arrows). */
 static void On_OverrideButton(void)
 {
-  __HAL_TIM_SET_AUTORELOAD(&htim3, 0);
+  Buzzer_Stop();             // silence immediately (before the slow LCD update)
   HAL_GPIO_WritePin(GPIOI, GPIO_PIN_1, GPIO_PIN_RESET);
 
   system_status = "SYSTEM LOCKED";
   LCD_DisplayString("");     // line 1 = system_status, line 2 blank
   BT_SendStatus('A');        // emergency ack back to Node A
+}
+
+/* ======================================================================
+ *  BUZZER (main-loop side, non-blocking)
+ * ====================================================================== */
+
+/* CubeMX has TIM3 Period = 0, which FREEZES the counter. With auto-reload
+ * preload enabled, a new ARR only takes effect at the next update event -
+ * which a frozen counter never produces. So: write ARR, then force an
+ * update event (UG) to load it (and CCR1 = 0) into the live registers. */
+static void Buzzer_Init(void)
+{
+  BUZZER_OFF();                                          // CCR1 = 0 (CubeMX set 142)
+  __HAL_TIM_SET_AUTORELOAD(&htim3, BUZZER_PERIOD - 1);   // 250 ticks -> 4 kHz
+  htim3.Instance->EGR = TIM_EGR_UG;                      // load ARR + CCR1 now
+}
+
+/* Start a pattern from step 0 (ON). Replaces whatever was playing. */
+static void Buzzer_Play(const uint16_t *pattern, uint8_t steps)
+{
+  buzz_pattern    = pattern;
+  buzz_steps      = steps;
+  buzz_index      = 0;
+  buzz_step_start = HAL_GetTick();
+  BUZZER_ON();
+}
+
+/* Silence now and forget the pattern. */
+static void Buzzer_Stop(void)
+{
+  buzz_pattern = NULL;
+  BUZZER_OFF();
+}
+
+/* Call every main-loop pass. When the current step's time is up, move to
+ * the next step (even index = ON, odd = OFF); after the last step, stop. */
+static void Buzzer_Update(void)
+{
+  if (buzz_pattern == NULL)
+    return;                                   // nothing playing
+
+  uint32_t now = HAL_GetTick();
+  if (now - buzz_step_start < buzz_pattern[buzz_index])
+    return;                                   // current step still running
+
+  buzz_index++;
+  buzz_step_start = now;
+
+  if (buzz_index >= buzz_steps)
+  {
+    Buzzer_Stop();                            // pattern finished
+    return;
+  }
+
+  if ((buzz_index % 2) == 0)
+    BUZZER_ON();
+  else
+    BUZZER_OFF();
 }
 
 /* USER CODE END 4 */
