@@ -584,11 +584,12 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
  *  MAIN-LOOP SIDE - called from while(1), so delays / LCD / transmit are OK
  * ====================================================================== */
 
-/* Send a 1-byte status reply to Node A: 'G', 'D', or 'A'.
- * Blocking, ~1 ms at 9600 baud. Main loop only - never from a callback. */
+/* Send a status reply to Node A: 'G', 'D', or 'A', followed by '\n'.
+ * Blocking, ~2 ms at 9600 baud. Main loop only - never from a callback. */
 static void BT_SendStatus(uint8_t code)
 {
-  HAL_UART_Transmit(&huart6, &code, 1, 10);
+  uint8_t msg[2] = { code, '\n' };
+  HAL_UART_Transmit(&huart6, msg, sizeof(msg), 10);
 }
 
 /* Route one complete line (no '\n', NUL-terminated) by its message type.
